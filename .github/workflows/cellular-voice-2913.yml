@@ -1,4 +1,4 @@
-name: Build 2917 cellular voice candidate
+name: Build 2928 cellular voice candidate
 on:
   push:
     branches: [poki-2912-cellular-voice]
@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: JosssphZhou/poki
-          ref: 04f19da63c6e881e03508ca2ca41049fef7cb029
+          ref: 7bef863197f53e3a9b5eaef5ecf1d36a4749d84e
           persist-credentials: false
       - name: Apply cellular voice change
         shell: bash
@@ -20,37 +20,136 @@ jobs:
           git apply - <<'PATCH'
           --- a/native/ios-app/Poki/Voice/VoiceLink.swift
           +++ b/native/ios-app/Poki/Voice/VoiceLink.swift
-          @@ -196,7 +196,8 @@
+          @@ -71,6 +71,7 @@
+               private var volume = 1.0
+               private var closing = false
+               /// Until the connection is open, a failure is connect's to report (it may try again), not a loss.
+          +    private var disconnectGeneration = 0
+               private var opened = false
+           
+               init(onEvent: @escaping @MainActor ([String: Any]) -> Void, onClosed: @escaping @MainActor (String) -> Void) {
+          @@ -203,9 +204,24 @@
                    try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-                       peer.setLocalDescription(offer) { error in if let error { done.resume(throwing: error) } else { done.resume() } }
+                       peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answer)) { error in if let error { done.resume(throwing: error) } else { done.resume() } }
                    }
-          -        let answer = try await exchange(offer.sdp)
-          +        // Include any local candidates already gathered without delaying signaling.
-          +        let answer = try await exchange(peer.localDescription?.sdp ?? offer.sdp)
-                   // The largest event the data channel takes (64 KiB when the answer names none): a screenshot must fit.
-                   let size = answer.range(of: #"a=max-message-size:\d+"#, options: .regularExpression).map { answer[$0].dropFirst(19) } ?? "none named"
-                   await MainActor.run { AppLog.shared.add("voice", "data channel max-message-size: \(size)") }
-          @@ -330,11 +331,7 @@
+          -        let deadline = Date().addingTimeInterval(12)
+          +        let clock = ContinuousClock()
+          +        let started = clock.now
+          +        let hardLimit = started.advanced(by: .seconds(24))
+          +        var deadline = started.advanced(by: .seconds(12))
+          +        var sawIce = false
+          +        var sawPeer = false
+                   while channel?.readyState != .open {
+          -            if Date() > deadline || peer.connectionState == .failed { throw VoiceError.noPath(Self.describe(peer.iceConnectionState)) }
+          +            let ice = peer.iceConnectionState
+          +            let state = peer.connectionState
+          +            let iceReady = ice == .connected || ice == .completed
+          +            if (!sawIce && iceReady) || (!sawPeer && state == .connected) {
+          +                sawIce = sawIce || iceReady
+          +                sawPeer = sawPeer || state == .connected
+          +                deadline = min(hardLimit, max(deadline, clock.now.advanced(by: .seconds(8))))
+          +            }
+          +            if state == .failed || channel?.readyState == .closed || clock.now >= deadline {
+          +                throw VoiceError.noPath(Self.describe(ice))
+          +            }
+                       try await Task.sleep(for: .milliseconds(20))
+                   }
+                   lock.withLock { opened = true }
+          @@ -302,9 +318,9 @@
+                   }
+               }
+           
+          -    private func lost(_ reason: String) {
+          +    private func lost(_ reason: String, generation: Int? = nil) {
+                   let first = lock.withLock { () -> Bool in
+          -            guard !closing, opened else { return false }
+          +            guard generation == nil || generation == disconnectGeneration, !closing, opened else { return false }
+                       closing = true
+                       return true
+                   }
+          @@ -328,12 +344,16 @@
+               // MARK: RTCPeerConnectionDelegate
+           
                func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
+          +        let generation = lock.withLock {
+          +            disconnectGeneration += 1
+          +            return disconnectGeneration
+          +        }
                    switch newState {
                    case .failed: lost("the network path failed")
-          -        case .disconnected:
+                   case .disconnected:
           -            // ICE often recovers from a short gap by itself; give it a few seconds before giving up.
           -            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak peerConnection] in
           -                if let peerConnection, peerConnection.connectionState != .connected { self?.lost("the network dropped") }
-          -            }
-          +        // A transient disconnect can recover. Terminal peer failure and channel closure still end the call.
+          +            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak peerConnection] in
+          +                guard peerConnection?.connectionState == .disconnected else { return }
+          +                self?.lost("the network dropped", generation: generation)
+                       }
                    default: break
                    }
+          --- a/native/ios-app/Poki/Voice/VoiceModel.swift
+          +++ b/native/ios-app/Poki/Voice/VoiceModel.swift
+          @@ -568,6 +568,7 @@
+               /// The server opened this session: it takes events now.
+               private var ready = false
+               private var session = 0
+          +    private var recoveryUsed = false
+               private var activeResponse: String?
+               private var wantsResponse = false
+               private var manualRealtimeTurns = false
+          @@ -845,7 +846,7 @@
                }
+           
+               @discardableResult
+          -    func start(microphone: Bool = true, captureOpening: Bool = false,
+          +    func start(microphone: Bool = true, captureOpening: Bool = false, recovering: Bool = false,
+                          backgroundRecordingGrant grant: BackgroundRecordingGrant? = nil,
+                          presentSpeechPermission: SpeechPermissionPresenter = { request in await request() },
+                          onSessionClaimed: (@MainActor (Int) -> Bool)? = nil) async -> Int? {
+          @@ -865,6 +866,7 @@
+                   }
+                   phase = .connecting
+                   needsChatGPTSignIn = false
+          +        recoveryUsed = recovering
+                   session = nextSession
+                   let number = session
+                   if let grant {
+          @@ -1722,6 +1724,27 @@
+                       finishLiveClose(reason, confirmed: confirmed)
+                       return
+                   }
+          +        // Recover the foreground subscription transport once. Never submit old audio or repeat a tool call.
+          +        let transportLost = ["the network dropped", "the network path failed", "the data channel closed"].contains(reason)
+          +        if !confirmed, transportLost, connectionOpen, usesCodexLive, !inBackground,
+          +           !recoveryUsed, !codexWorkPending, !calls.contains(where: { $0.state == .running }),
+          +           backgroundRecordingGrant == nil, openingCapture == nil {
+          +            endSession()
+          +            endTranscript()
+          +            session += 1
+          +            let recoverySession = session
+          +            phase = .connecting
+          +            trace("recovering voice connection")
+          +            Task { @MainActor [weak self] in
+          +                guard let self, self.session == recoverySession, !self.inBackground else {
+          +                    if let self, self.session == recoverySession { self.stop() }
+          +                    return
+          +                }
+          +                self.phase = .off
+          +                _ = await self.start(recovering: true)
+          +            }
+          +            return
+          +        }
+                   if !confirmed, startOpeningDictation() { return }
+                   if usesLive && ready { logLiveClose(reason, confirmed: confirmed) }
+                   endSession()
           PATCH
       - uses: ./.github/actions/build-ipa
         with:
           version: '0.5.2'
-          build: '2917'
+          build: '2928'
           editions: external
       - uses: actions/upload-artifact@v4
         with:
-          name: Poki-2917
+          name: Poki-2928
           path: out/*.ipa
           if-no-files-found: error
